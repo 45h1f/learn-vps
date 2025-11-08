@@ -1,0 +1,300 @@
+name: Deploy Laravel Application
+
+on:
+  push:
+    branches:
+      - main
+      - production
+  workflow_dispatch:
+
+env:
+  PHP_VERSION: '8.1'
+  NODE_VERSION: '18'
+
+jobs:
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          extensions: mbstring, xml, bcmath, curl, mysql, zip
+          coverage: none
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Get Composer Cache Directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> $GITHUB_OUTPUT
+
+      - name: Cache Composer dependencies
+        uses: actions/cache@v3
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-${{ hashFiles('**/composer.lock') }}
+          restore-keys: ${{ runner.os }}-composer-
+
+      - name: Cache NPM dependencies
+        uses: actions/cache@v3
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: ${{ runner.os }}-node-
+
+      - name: Install Composer dependencies
+        run: composer install --prefer-dist --no-interaction --no-dev --optimize-autoloader
+
+      - name: Install NPM dependencies
+        run: npm ci
+
+      - name: Build assets
+        run: npm run build
+
+      - name: Create deployment archive
+        run: |
+          tar -czf deployment.tar.gz \
+            --exclude=node_modules \
+            --exclude=.git \
+            --exclude=.github \
+            --exclude=tests \
+            --exclude=storage/*.log \
+            --exclude=.env \
+            .
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H ${{ secrets.SERVER_IP }} >> ~/.ssh/known_hosts
+
+      - name: Copy files to server
+        run: |
+          scp -i ~/.ssh/deploy_key deployment.tar.gz ${{ secrets.SSH_USER }}@${{ secrets.SERVER_IP }}:/tmp/
+
+      - name: Deploy on server
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.SSH_USER }}@${{ secrets.SERVER_IP }} << 'ENDSSH'
+            set -e
+
+            # Configuration
+            APP_DIR="${{ secrets.APP_DIR }}"
+            BACKUP_DIR="/var/backups/laravel"
+            TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+
+            echo "🚀 Starting deployment..."
+
+            # Create backup directory
+            mkdir -p $BACKUP_DIR
+
+            # Backup current installation
+            if [ -d "$APP_DIR" ]; then
+              echo "📦 Creating backup..."
+              cd $APP_DIR
+              tar -czf $BACKUP_DIR/backup_${TIMESTAMP}.tar.gz \
+                --exclude=node_modules \
+                --exclude=vendor \
+                --exclude=storage/framework/cache \
+                --exclude=storage/logs \
+                .
+              echo "✓ Backup created: backup_${TIMESTAMP}.tar.gz"
+            fi
+
+            # Create app directory if doesn't exist
+            mkdir -p $APP_DIR
+
+            # Extract new files
+            echo "📂 Extracting new files..."
+            cd $APP_DIR
+            tar -xzf /tmp/deployment.tar.gz
+            rm /tmp/deployment.tar.gz
+
+            # Copy environment file (should already exist on server)
+            if [ ! -f .env ]; then
+              echo "⚠️  Warning: .env file not found!"
+              echo "Please create .env file manually"
+            fi
+
+            # Set proper permissions
+            echo "🔒 Setting permissions..."
+            sudo chown -R $USER:www-data $APP_DIR
+            sudo chmod -R 755 $APP_DIR/storage
+            sudo chmod -R 755 $APP_DIR/bootstrap/cache
+
+            # Install/update composer dependencies (if needed)
+            echo "📦 Running composer install..."
+            composer install --no-interaction --no-dev --optimize-autoloader
+
+            # Run Laravel commands
+            echo "⚙️  Running Laravel commands..."
+            php artisan down --message="Maintenance mode: Deployment in progress" || true
+
+            # Clear caches
+            php artisan config:clear
+            php artisan cache:clear
+            php artisan view:clear
+            php artisan route:clear
+
+            # Run migrations
+            echo "🗄️  Running database migrations..."
+            php artisan migrate --force
+
+            # Optimize for production
+            echo "⚡ Optimizing application..."
+            php artisan config:cache
+            php artisan route:cache
+            php artisan view:cache
+            php artisan event:cache
+            php artisan optimize
+
+            # Restart queue workers
+            echo "🔄 Restarting queue workers..."
+            php artisan queue:restart
+
+            # Bring application back up
+            php artisan up
+
+            # Reload PHP-FPM
+            sudo systemctl reload php8.1-fpm
+
+            # Clean old backups (keep last 5)
+            echo "🧹 Cleaning old backups..."
+            cd $BACKUP_DIR
+            ls -t backup_*.tar.gz | tail -n +6 | xargs -r rm
+
+            echo "✅ Deployment completed successfully!"
+            echo "📊 Application status:"
+            php artisan --version
+          ENDSSH
+
+      - name: Health check
+        run: |
+          sleep 5
+          response=$(curl -s -o /dev/null -w "%{http_code}" https://${{ secrets.APP_URL }})
+          if [ $response -eq 200 ]; then
+            echo "✅ Health check passed (HTTP $response)"
+          else
+            echo "❌ Health check failed (HTTP $response)"
+            exit 1
+          fi
+
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -f ~/.ssh/deploy_key
+          rm -f deployment.tar.gz
+
+      - name: Notify on success
+        if: success()
+        run: |
+          echo "🎉 Deployment successful!"
+          # Add Slack/Discord notification here if needed
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          echo "❌ Deployment failed!"
+          # Add Slack/Discord notification here if needed
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.SSH_USER }}@${{ secrets.SERVER_IP }} << 'ENDSSH'
+            set -e
+            APP_DIR="${{ secrets.APP_DIR }}"
+            BACKUP_DIR="/var/backups/laravel"
+
+            echo "🔄 Rolling back to previous version..."
+
+            # Get latest backup
+            LATEST_BACKUP=$(ls -t $BACKUP_DIR/backup_*.tar.gz | head -1)
+
+            if [ -n "$LATEST_BACKUP" ]; then
+              cd $APP_DIR
+              tar -xzf $LATEST_BACKUP
+
+              # Run necessary commands
+              php artisan config:cache
+              php artisan route:cache
+              php artisan view:cache
+              php artisan up
+
+              sudo systemctl reload php8.1-fpm
+
+              echo "✅ Rollback completed"
+            else
+              echo "❌ No backup found for rollback"
+              exit 1
+            fi
+          ENDSSH
+
+# ==========================================
+# SECRETS REQUIRED (GitHub Repository Settings > Secrets)
+# ==========================================
+#
+# SSH_PRIVATE_KEY    - Private SSH key for server access
+# SSH_USER           - SSH username (e.g., deploy)
+# SERVER_IP          - Server IP address
+# APP_DIR            - Application directory on server (e.g., /var/www/myapp)
+# APP_URL            - Application URL for health check (e.g., example.com)
+#
+# ==========================================
+# SERVER SETUP REQUIREMENTS
+# ==========================================
+#
+# 1. Create deployment user:
+#    sudo adduser deploy
+#    sudo usermod -aG www-data deploy
+#
+# 2. Add SSH public key:
+#    sudo -u deploy mkdir -p /home/deploy/.ssh
+#    sudo -u deploy nano /home/deploy/.ssh/authorized_keys
+#    # Paste your public key
+#    sudo chmod 700 /home/deploy/.ssh
+#    sudo chmod 600 /home/deploy/.ssh/authorized_keys
+#
+# 3. Grant sudo permissions for specific commands:
+#    sudo visudo
+#    # Add: deploy ALL=(ALL) NOPASSWD: /usr/bin/systemctl reload php8.1-fpm
+#    # Add: /usr/bin/chown, /usr/bin/chmod (for deployment)
+#
+# 4. Create application directory:
+#    sudo mkdir -p /var/www/myapp
+#    sudo chown -R deploy:www-data /var/www/myapp
+#
+# 5. Create .env file on server:
+#    sudo -u deploy nano /var/www/myapp/.env
+#    # Add production environment variables
+#
+# ==========================================
+# TESTING LOCALLY
+# ==========================================
+#
+# Use act to test GitHub Actions locally:
+# https://github.com/nektos/act
+#
+# Install: curl https://raw.githubusercontent.com/nektos/act/master/install.sh | sudo bash
+# Run: act -j deploy
+#
+# ==========================================
+# BEST PRACTICES
+# ==========================================
+#
+# 1. Always test in staging environment first
+# 2. Use .env for environment-specific configs
+# 3. Never commit secrets to repository
+# 4. Monitor deployment logs
+# 5. Have rollback plan ready
+# 6. Run database migrations carefully
+# 7. Keep backups of production data
+# 8. Use zero-downtime deployment strategies
+#

@@ -1,0 +1,322 @@
+[Unit]
+Description=Laravel Queue Worker
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# User and Group
+User=www-data
+Group=www-data
+
+# Working directory (change to your Laravel app path)
+WorkingDirectory=/var/www/laravel
+
+# The command to run
+ExecStart=/usr/bin/php /var/www/laravel/artisan queue:work --sleep=3 --tries=3 --max-time=3600
+
+# Restart policy
+Restart=always
+RestartSec=10s
+
+# Start timeout
+TimeoutStartSec=30s
+
+# Stop gracefully
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=60s
+
+# Security settings
+NoNewPrivileges=true
+PrivateTmp=true
+
+# Resource limits
+LimitNOFILE=65536
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=laravel-queue
+
+[Install]
+WantedBy=multi-user.target
+
+
+# ==========================================
+# USAGE INSTRUCTIONS
+# ==========================================
+#
+# 1. CUSTOMIZE THE SERVICE:
+#    - Change User and Group if needed (default: www-data)
+#    - Update WorkingDirectory to your Laravel app path
+#    - Adjust ExecStart path to match your app location
+#    - Modify queue options as needed:
+#      --sleep=3          # Seconds to sleep when no jobs
+#      --tries=3          # Number of times to attempt a job
+#      --max-time=3600    # Maximum seconds worker should run
+#      --queue=default    # Specify queue name
+#      --timeout=60       # Job timeout in seconds
+#
+# 2. INSTALL THE SERVICE:
+#    sudo cp laravel-queue.service /etc/systemd/system/
+#    sudo systemctl daemon-reload
+#    sudo systemctl enable laravel-queue
+#    sudo systemctl start laravel-queue
+#
+# 3. MANAGE THE SERVICE:
+#    sudo systemctl status laravel-queue     # Check status
+#    sudo systemctl start laravel-queue      # Start service
+#    sudo systemctl stop laravel-queue       # Stop service
+#    sudo systemctl restart laravel-queue    # Restart service
+#    sudo systemctl enable laravel-queue     # Enable at boot
+#    sudo systemctl disable laravel-queue    # Disable at boot
+#
+# 4. VIEW LOGS:
+#    journalctl -u laravel-queue -f              # Follow logs
+#    journalctl -u laravel-queue -n 100          # Last 100 lines
+#    journalctl -u laravel-queue --since "1 hour ago"
+#    journalctl -u laravel-queue --since "2024-01-01"
+#
+# 5. RESTART QUEUE WORKERS (after code deployment):
+#    php artisan queue:restart
+#    # This signals all workers to gracefully restart
+#
+# ==========================================
+# MULTIPLE QUEUE WORKERS
+# ==========================================
+#
+# For processing multiple queues or parallel processing:
+#
+# Option 1: Multiple instances of same service
+# Create laravel-queue@.service (template):
+#
+# [Unit]
+# Description=Laravel Queue Worker %i
+# [Service]
+# ExecStart=/usr/bin/php /var/www/laravel/artisan queue:work --queue=%i
+# [Install]
+# WantedBy=multi-user.target
+#
+# Then enable multiple instances:
+# sudo systemctl enable laravel-queue@default
+# sudo systemctl enable laravel-queue@emails
+# sudo systemctl enable laravel-queue@notifications
+#
+# Option 2: Separate service files
+# Create separate files for each queue:
+# - laravel-queue-default.service
+# - laravel-queue-emails.service
+# - laravel-queue-notifications.service
+#
+# ==========================================
+# SUPERVISOR ALTERNATIVE
+# ==========================================
+#
+# If you prefer Supervisor instead of systemd:
+#
+# Install Supervisor:
+# sudo apt install supervisor
+#
+# Create config file: /etc/supervisor/conf.d/laravel-worker.conf
+#
+# [program:laravel-worker]
+# process_name=%(program_name)s_%(process_num)02d
+# command=php /var/www/laravel/artisan queue:work --sleep=3 --tries=3 --max-time=3600
+# autostart=true
+# autorestart=true
+# stopasgroup=true
+# killasgroup=true
+# user=www-data
+# numprocs=8
+# redirect_stderr=true
+# stdout_logfile=/var/www/laravel/storage/logs/worker.log
+# stopwaitsecs=3600
+#
+# Then:
+# sudo supervisorctl reread
+# sudo supervisorctl update
+# sudo supervisorctl start laravel-worker:*
+#
+# ==========================================
+# QUEUE OPTIONS EXPLAINED
+# ==========================================
+#
+# --queue=default,emails,notifications
+#   Process multiple queues (in priority order)
+#
+# --sleep=3
+#   Seconds to sleep when no jobs are available
+#
+# --tries=3
+#   Number of times to attempt a job before failing
+#
+# --max-time=3600
+#   Maximum seconds the worker should run before restarting
+#   Useful for preventing memory leaks
+#
+# --timeout=60
+#   Seconds a job is allowed to run before being killed
+#
+# --delay=0
+#   Seconds to delay failed jobs before retrying
+#
+# --memory=128
+#   Memory limit in megabytes (worker restarts if exceeded)
+#
+# --force
+#   Force worker to run even in production
+#
+# --max-jobs=1000
+#   Process max number of jobs then restart
+#
+# ==========================================
+# LARAVEL HORIZON ALTERNATIVE
+# ==========================================
+#
+# For advanced queue management, consider Laravel Horizon:
+#
+# Install Horizon:
+# composer require laravel/horizon
+# php artisan horizon:install
+# php artisan migrate
+#
+# Horizon service file:
+#
+# [Unit]
+# Description=Laravel Horizon
+# After=network.target
+#
+# [Service]
+# Type=simple
+# User=www-data
+# WorkingDirectory=/var/www/laravel
+# ExecStart=/usr/bin/php /var/www/laravel/artisan horizon
+# Restart=always
+# RestartSec=10s
+#
+# [Install]
+# WantedBy=multi-user.target
+#
+# Access Horizon dashboard: http://yourapp.com/horizon
+#
+# ==========================================
+# TROUBLESHOOTING
+# ==========================================
+#
+# Worker not starting:
+# - Check logs: journalctl -u laravel-queue -n 50
+# - Verify PHP path: which php
+# - Check Laravel app path
+# - Verify permissions: ls -l /var/www/laravel
+# - Test manually: sudo -u www-data php artisan queue:work --once
+#
+# Jobs not processing:
+# - Check queue connection in .env (QUEUE_CONNECTION=database/redis)
+# - Verify database/redis is running
+# - Check for failed jobs: php artisan queue:failed
+# - Monitor queue: php artisan queue:monitor
+#
+# Worker using too much memory:
+# - Add --memory=128 option
+# - Add --max-time=3600 option
+# - Check for memory leaks in jobs
+# - Restart workers regularly
+#
+# Workers not restarting after deployment:
+# - Run: php artisan queue:restart
+# - This puts a signal in cache to restart all workers
+# - Workers check this signal after each job
+#
+# ==========================================
+# MONITORING QUEUE WORKERS
+# ==========================================
+#
+# Check if workers are running:
+# systemctl status laravel-queue
+# ps aux | grep "queue:work"
+#
+# Monitor queue in real-time:
+# php artisan queue:monitor
+#
+# Check queue size:
+# php artisan queue:work --once --verbose
+#
+# View failed jobs:
+# php artisan queue:failed
+#
+# Retry failed jobs:
+# php artisan queue:retry all
+#
+# Clear failed jobs:
+# php artisan queue:flush
+#
+# ==========================================
+# BEST PRACTICES
+# ==========================================
+#
+# 1. Always restart workers after code deployment
+# 2. Use --max-time to prevent memory leaks
+# 3. Monitor failed jobs regularly
+# 4. Set appropriate --tries based on job criticality
+# 5. Use different queues for different job priorities
+# 6. Log important information in jobs
+# 7. Handle job failures gracefully
+# 8. Test jobs thoroughly before production
+# 9. Monitor worker performance
+# 10. Use Horizon for better visibility (optional)
+#
+# ==========================================
+# EXAMPLE JOB (Laravel)
+# ==========================================
+#
+# Create job:
+# php artisan make:job ProcessOrder
+#
+# app/Jobs/ProcessOrder.php:
+#
+# <?php
+#
+# namespace App\Jobs;
+#
+# use Illuminate\Bus\Queueable;
+# use Illuminate\Contracts\Queue\ShouldQueue;
+# use Illuminate\Foundation\Bus\Dispatchable;
+# use Illuminate\Queue\InteractsWithQueue;
+# use Illuminate\Queue\SerializesModels;
+#
+# class ProcessOrder implements ShouldQueue
+# {
+#     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
+#
+#     public $tries = 3;
+#     public $timeout = 120;
+#     public $maxExceptions = 3;
+#
+#     protected $order;
+#
+#     public function __construct($order)
+#     {
+#         $this->order = $order;
+#     }
+#
+#     public function handle()
+#     {
+#         // Process the order
+#         \Log::info('Processing order: ' . $this->order->id);
+#
+#         // Your logic here
+#     }
+#
+#     public function failed($exception)
+#     {
+#         // Handle job failure
+#         \Log::error('Order processing failed: ' . $exception->getMessage());
+#     }
+# }
+#
+# Dispatch job:
+# ProcessOrder::dispatch($order);
+# ProcessOrder::dispatch($order)->onQueue('high-priority');
+# ProcessOrder::dispatch($order)->delay(now()->addMinutes(10));

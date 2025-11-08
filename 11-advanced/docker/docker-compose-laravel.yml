@@ -1,0 +1,342 @@
+version: '3.8'
+
+# Docker Compose for Laravel Application
+# Complete production-ready setup with Nginx, PHP-FPM, MySQL, Redis, and Queue Worker
+
+services:
+  # Nginx Web Server
+  nginx:
+    image: nginx:alpine
+    container_name: laravel-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./:/var/www/html
+      - ./docker/nginx/conf.d:/etc/nginx/conf.d
+      - ./docker/nginx/ssl:/etc/nginx/ssl
+      - nginx_logs:/var/log/nginx
+    depends_on:
+      - php
+    networks:
+      - laravel
+
+  # PHP-FPM Application
+  php:
+    build:
+      context: .
+      dockerfile: ./docker/php/Dockerfile
+    container_name: laravel-php
+    restart: unless-stopped
+    working_dir: /var/www/html
+    volumes:
+      - ./:/var/www/html
+      - ./docker/php/php.ini:/usr/local/etc/php/php.ini
+      - php_logs:/var/log/php
+    environment:
+      - APP_ENV=${APP_ENV:-production}
+      - APP_DEBUG=${APP_DEBUG:-false}
+      - DB_HOST=mysql
+      - DB_DATABASE=${DB_DATABASE:-laravel}
+      - DB_USERNAME=${DB_USERNAME:-laravel}
+      - DB_PASSWORD=${DB_PASSWORD:-secret}
+      - REDIS_HOST=redis
+      - CACHE_DRIVER=redis
+      - SESSION_DRIVER=redis
+      - QUEUE_CONNECTION=redis
+    depends_on:
+      - mysql
+      - redis
+    networks:
+      - laravel
+
+  # MySQL Database
+  mysql:
+    image: mysql:8.0
+    container_name: laravel-mysql
+    restart: unless-stopped
+    ports:
+      - "3306:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-rootsecret}
+      MYSQL_DATABASE: ${DB_DATABASE:-laravel}
+      MYSQL_USER: ${DB_USERNAME:-laravel}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-secret}
+      MYSQL_ROOT_HOST: '%'
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./docker/mysql/my.cnf:/etc/mysql/conf.d/my.cnf
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d
+    command: --default-authentication-plugin=mysql_native_password
+    networks:
+      - laravel
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis Cache & Queue
+  redis:
+    image: redis:alpine
+    container_name: laravel-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+      - ./docker/redis/redis.conf:/usr/local/etc/redis/redis.conf
+    command: redis-server /usr/local/etc/redis/redis.conf
+    networks:
+      - laravel
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # Laravel Queue Worker
+  queue:
+    build:
+      context: .
+      dockerfile: ./docker/php/Dockerfile
+    container_name: laravel-queue
+    restart: unless-stopped
+    working_dir: /var/www/html
+    volumes:
+      - ./:/var/www/html
+    command: php artisan queue:work --sleep=3 --tries=3 --max-time=3600
+    environment:
+      - APP_ENV=${APP_ENV:-production}
+      - APP_DEBUG=${APP_DEBUG:-false}
+      - DB_HOST=mysql
+      - DB_DATABASE=${DB_DATABASE:-laravel}
+      - DB_USERNAME=${DB_USERNAME:-laravel}
+      - DB_PASSWORD=${DB_PASSWORD:-secret}
+      - REDIS_HOST=redis
+      - QUEUE_CONNECTION=redis
+    depends_on:
+      - mysql
+      - redis
+    networks:
+      - laravel
+
+  # Laravel Scheduler (optional)
+  scheduler:
+    build:
+      context: .
+      dockerfile: ./docker/php/Dockerfile
+    container_name: laravel-scheduler
+    restart: unless-stopped
+    working_dir: /var/www/html
+    volumes:
+      - ./:/var/www/html
+    command: >
+      sh -c "while true; do
+        php artisan schedule:run --verbose --no-interaction &
+        sleep 60
+      done"
+    environment:
+      - APP_ENV=${APP_ENV:-production}
+      - DB_HOST=mysql
+      - REDIS_HOST=redis
+    depends_on:
+      - mysql
+      - redis
+    networks:
+      - laravel
+
+  # PHPMyAdmin (optional - development only)
+  phpmyadmin:
+    image: phpmyadmin/phpmyadmin
+    container_name: laravel-phpmyadmin
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    environment:
+      PMA_HOST: mysql
+      PMA_PORT: 3306
+      PMA_USER: ${DB_USERNAME:-laravel}
+      PMA_PASSWORD: ${DB_PASSWORD:-secret}
+      UPLOAD_LIMIT: 100M
+    depends_on:
+      - mysql
+    networks:
+      - laravel
+    profiles:
+      - dev
+
+  # Mailhog (optional - development only)
+  mailhog:
+    image: mailhog/mailhog
+    container_name: laravel-mailhog
+    restart: unless-stopped
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    networks:
+      - laravel
+    profiles:
+      - dev
+
+  # Node.js for asset compilation (optional)
+  node:
+    image: node:18-alpine
+    container_name: laravel-node
+    working_dir: /var/www/html
+    volumes:
+      - ./:/var/www/html
+    command: sh -c "npm install && npm run build"
+    networks:
+      - laravel
+    profiles:
+      - build
+
+networks:
+  laravel:
+    driver: bridge
+
+volumes:
+  mysql_data:
+    driver: local
+  redis_data:
+    driver: local
+  nginx_logs:
+    driver: local
+  php_logs:
+    driver: local
+
+# ==========================================
+# USAGE INSTRUCTIONS
+# ==========================================
+#
+# 1. SETUP:
+#    Create .env file with your configuration
+#    Create docker directory structure:
+#    mkdir -p docker/{nginx/conf.d,nginx/ssl,php,mysql,redis}
+#
+# 2. CREATE DOCKERFILE for PHP:
+#    See docker/php/Dockerfile example below
+#
+# 3. CREATE NGINX CONFIG:
+#    See docker/nginx/conf.d/default.conf example below
+#
+# 4. START SERVICES:
+#    docker-compose up -d
+#
+# 5. INSTALL LARAVEL:
+#    docker-compose exec php composer install
+#    docker-compose exec php php artisan key:generate
+#    docker-compose exec php php artisan migrate
+#
+# 6. START WITH DEV TOOLS:
+#    docker-compose --profile dev up -d
+#
+# 7. BUILD ASSETS:
+#    docker-compose --profile build run node
+#
+# 8. STOP SERVICES:
+#    docker-compose down
+#
+# 9. VIEW LOGS:
+#    docker-compose logs -f
+#    docker-compose logs -f php
+#    docker-compose logs -f nginx
+#
+# 10. ACCESS CONTAINERS:
+#     docker-compose exec php bash
+#     docker-compose exec mysql mysql -u laravel -p
+#
+# ==========================================
+# EXAMPLE DOCKERFILE (docker/php/Dockerfile)
+# ==========================================
+#
+# FROM php:8.1-fpm
+#
+# # Install dependencies
+# RUN apt-get update && apt-get install -y \
+#     git curl libpng-dev libonig-dev libxml2-dev zip unzip
+#
+# # Install PHP extensions
+# RUN docker-php-ext-install pdo_mysql mbstring exif pcntl bcmath gd
+#
+# # Install Redis extension
+# RUN pecl install redis && docker-php-ext-enable redis
+#
+# # Install Composer
+# COPY --from=composer:latest /usr/bin/composer /usr/bin/composer
+#
+# # Set working directory
+# WORKDIR /var/www/html
+#
+# # Create system user
+# RUN useradd -G www-data,root -u 1000 -d /home/laravel laravel
+# RUN mkdir -p /home/laravel/.composer && \
+#     chown -R laravel:laravel /home/laravel
+#
+# USER laravel
+#
+# ==========================================
+# EXAMPLE NGINX CONFIG (docker/nginx/conf.d/default.conf)
+# ==========================================
+#
+# server {
+#     listen 80;
+#     server_name localhost;
+#     root /var/www/html/public;
+#     index index.php index.html;
+#
+#     location / {
+#         try_files $uri $uri/ /index.php?$query_string;
+#     }
+#
+#     location ~ \.php$ {
+#         fastcgi_pass php:9000;
+#         fastcgi_index index.php;
+#         fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
+#         include fastcgi_params;
+#     }
+#
+#     location ~ /\.(?!well-known).* {
+#         deny all;
+#     }
+# }
+#
+# ==========================================
+# EXAMPLE .ENV ENTRIES
+# ==========================================
+#
+# DB_CONNECTION=mysql
+# DB_HOST=mysql
+# DB_PORT=3306
+# DB_DATABASE=laravel
+# DB_USERNAME=laravel
+# DB_PASSWORD=secret
+#
+# REDIS_HOST=redis
+# REDIS_PASSWORD=null
+# REDIS_PORT=6379
+#
+# CACHE_DRIVER=redis
+# SESSION_DRIVER=redis
+# QUEUE_CONNECTION=redis
+#
+# MAIL_MAILER=smtp
+# MAIL_HOST=mailhog
+# MAIL_PORT=1025
+#
+# ==========================================
+# PRODUCTION TIPS
+# ==========================================
+#
+# 1. Use environment variables for sensitive data
+# 2. Enable SSL/TLS for production
+# 3. Set appropriate resource limits
+# 4. Use named volumes for data persistence
+# 5. Regular backups of mysql_data volume
+# 6. Monitor container health
+# 7. Use secrets management (Docker Swarm/Kubernetes)
+# 8. Implement proper logging
+# 9. Set up container restart policies
+# 10. Use multi-stage builds for smaller images

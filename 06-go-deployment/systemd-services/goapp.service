@@ -1,0 +1,239 @@
+[Unit]
+Description=Go Web Application
+Documentation=https://github.com/yourusername/your-go-app
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# User and Group (run as non-root user)
+User=goapp
+Group=goapp
+
+# Working directory
+WorkingDirectory=/opt/goapp
+
+# Environment variables
+Environment="GO_ENV=production"
+Environment="PORT=8080"
+Environment="HOST=127.0.0.1"
+
+# Load additional environment variables from file
+EnvironmentFile=-/opt/goapp/.env
+
+# The executable
+ExecStart=/opt/goapp/bin/goapp
+
+# Restart policy
+Restart=always
+RestartSec=5s
+
+# Start timeout
+TimeoutStartSec=30s
+
+# Stop gracefully with SIGTERM, then SIGKILL after timeout
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+
+# Security settings
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/goapp/logs /opt/goapp/uploads
+
+# Resource limits
+LimitNOFILE=65536
+LimitNPROC=4096
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=goapp
+
+[Install]
+WantedBy=multi-user.target
+
+
+# ========================================
+# USAGE INSTRUCTIONS
+# ========================================
+#
+# 1. CREATE USER AND GROUP:
+#    sudo useradd -r -s /bin/false goapp
+#    sudo mkdir -p /opt/goapp/{bin,logs,uploads}
+#    sudo chown -R goapp:goapp /opt/goapp
+#
+# 2. BUILD AND DEPLOY GO APP:
+#    CGO_ENABLED=0 GOOS=linux go build -o goapp
+#    sudo cp goapp /opt/goapp/bin/
+#    sudo chown goapp:goapp /opt/goapp/bin/goapp
+#    sudo chmod +x /opt/goapp/bin/goapp
+#
+# 3. CREATE ENVIRONMENT FILE (optional):
+#    sudo nano /opt/goapp/.env
+#    Add environment variables:
+#      DATABASE_URL=postgres://user:pass@localhost/dbname
+#      REDIS_URL=redis://localhost:6379
+#      API_KEY=your-secret-key
+#    sudo chown goapp:goapp /opt/goapp/.env
+#    sudo chmod 600 /opt/goapp/.env
+#
+# 4. INSTALL SYSTEMD SERVICE:
+#    sudo cp goapp.service /etc/systemd/system/
+#    sudo systemctl daemon-reload
+#    sudo systemctl enable goapp
+#    sudo systemctl start goapp
+#
+# 5. CHECK STATUS:
+#    sudo systemctl status goapp
+#    journalctl -u goapp -f
+#
+# 6. MANAGE SERVICE:
+#    sudo systemctl start goapp      # Start service
+#    sudo systemctl stop goapp       # Stop service
+#    sudo systemctl restart goapp    # Restart service
+#    sudo systemctl reload goapp     # Reload if supported
+#    sudo systemctl status goapp     # Check status
+#    sudo systemctl enable goapp     # Enable at boot
+#    sudo systemctl disable goapp    # Disable at boot
+#
+# 7. VIEW LOGS:
+#    journalctl -u goapp -f              # Follow logs
+#    journalctl -u goapp -n 100          # Last 100 lines
+#    journalctl -u goapp --since "1 hour ago"
+#    journalctl -u goapp --since "2023-01-01"
+
+
+# ========================================
+# ADVANCED CONFIGURATION OPTIONS
+# ========================================
+
+# MULTIPLE INSTANCES (Load Balancing):
+# Create multiple service files: goapp@.service
+# [Unit]
+# Description=Go Web Application Instance %i
+# [Service]
+# Environment="PORT=808%i"
+# ExecStart=/opt/goapp/bin/goapp
+# [Install]
+# WantedBy=multi-user.target
+#
+# Then enable multiple instances:
+# sudo systemctl enable goapp@0 goapp@1 goapp@2
+# sudo systemctl start goapp@{0..2}
+
+
+# ENHANCED SECURITY SETTINGS:
+# Uncomment and add these for maximum security
+#
+# ProtectKernelTunables=true
+# ProtectKernelModules=true
+# ProtectControlGroups=true
+# RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# RestrictNamespaces=true
+# RestrictRealtime=true
+# RestrictSUIDSGID=true
+# LockPersonality=true
+# MemoryDenyWriteExecute=true
+# SystemCallFilter=@system-service
+# SystemCallErrorNumber=EPERM
+
+
+# RESOURCE LIMITS:
+# Control CPU and Memory usage
+#
+# CPUQuota=50%                    # Limit to 50% of one CPU core
+# MemoryMax=512M                  # Maximum memory usage
+# TasksMax=100                    # Maximum number of tasks
+# IOWeight=100                    # I/O priority (1-10000)
+
+
+# NOTIFICATION (if Go app supports systemd notifications):
+# Type=notify
+# NotifyAccess=main
+# In Go code, use: github.com/coreos/go-systemd/daemon
+# daemon.SdNotify(false, daemon.SdNotifyReady)
+
+
+# GRACEFUL SHUTDOWN (in your Go application):
+#
+# package main
+#
+# import (
+#     "context"
+#     "log"
+#     "net/http"
+#     "os"
+#     "os/signal"
+#     "syscall"
+#     "time"
+# )
+#
+# func main() {
+#     srv := &http.Server{
+#         Addr:    "127.0.0.1:8080",
+#         Handler: http.DefaultServeMux,
+#     }
+#
+#     // Handle shutdown signals
+#     sigChan := make(chan os.Signal, 1)
+#     signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+#
+#     go func() {
+#         if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+#             log.Fatalf("Server error: %v", err)
+#         }
+#     }()
+#
+#     <-sigChan
+#     log.Println("Shutting down gracefully...")
+#
+#     ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+#     defer cancel()
+#
+#     if err := srv.Shutdown(ctx); err != nil {
+#         log.Fatalf("Shutdown error: %v", err)
+#     }
+#
+#     log.Println("Server stopped")
+# }
+
+
+# MONITORING AND HEALTH CHECKS:
+# Add health check endpoint in your Go app
+# Then monitor with:
+# ExecStartPost=/usr/local/bin/health-check.sh
+#
+# health-check.sh:
+# #!/bin/bash
+# sleep 2
+# curl -f http://localhost:8080/health || exit 1
+
+
+# AUTOMATIC RESTART ON FAILURE:
+# The service will automatically restart on failure
+# Adjust these settings as needed:
+# Restart=on-failure              # Only restart on failure
+# RestartSec=10s                  # Wait 10 seconds before restart
+# StartLimitBurst=5               # Max 5 restarts
+# StartLimitIntervalSec=60s       # Within 60 seconds
+
+
+# LOGGING TO FILE (instead of journal):
+# StandardOutput=append:/opt/goapp/logs/output.log
+# StandardError=append:/opt/goapp/logs/error.log
+#
+# Note: Ensure log directory exists and is writable
+# sudo mkdir -p /opt/goapp/logs
+# sudo chown goapp:goapp /opt/goapp/logs
+
+
+# DIFFERENT ENVIRONMENTS:
+# Create separate service files for each environment
+#
+# goapp-dev.service    -> PORT=8080
+# goapp-staging.service -> PORT=8081
+# goapp-prod.service   -> PORT=8082

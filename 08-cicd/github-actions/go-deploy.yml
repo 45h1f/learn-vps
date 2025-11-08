@@ -1,0 +1,440 @@
+name: Deploy Go Application
+
+on:
+  push:
+    branches:
+      - main
+      - production
+  workflow_dispatch:
+
+env:
+  GO_VERSION: '1.21'
+  APP_NAME: 'goapp'
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Setup Go
+        uses: actions/setup-go@v4
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Cache Go modules
+        uses: actions/cache@v3
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Run tests
+        run: go test -v -race -coverprofile=coverage.txt -covermode=atomic ./...
+
+      - name: Run linter
+        uses: golangci/golangci-lint-action@v3
+        with:
+          version: latest
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Setup Go
+        uses: actions/setup-go@v4
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Cache Go modules
+        uses: actions/cache@v3
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-
+
+      - name: Build binary
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -a \
+            -installsuffix cgo \
+            -ldflags="-s -w -X main.version=${{ github.sha }} -X main.buildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -o ${{ env.APP_NAME }} \
+            .
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: ${{ env.APP_NAME }}
+          path: ${{ env.APP_NAME }}
+          retention-days: 1
+
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: build
+    environment:
+      name: production
+      url: https://${{ secrets.APP_URL }}
+
+    steps:
+      - name: Download binary artifact
+        uses: actions/download-artifact@v3
+        with:
+          name: ${{ env.APP_NAME }}
+
+      - name: Make binary executable
+        run: chmod +x ${{ env.APP_NAME }}
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H ${{ secrets.SERVER_IP }} >> ~/.ssh/known_hosts
+
+      - name: Copy binary to server
+        run: |
+          scp -i ~/.ssh/deploy_key ${{ env.APP_NAME }} ${{ secrets.SSH_USER }}@${{ secrets.SERVER_IP }}:/tmp/
+
+      - name: Deploy on server
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.SSH_USER }}@${{ secrets.SERVER_IP }} << 'ENDSSH'
+            set -e
+
+            # Configuration
+            APP_NAME="${{ env.APP_NAME }}"
+            APP_DIR="${{ secrets.APP_DIR }}"
+            SERVICE_NAME="${{ secrets.SERVICE_NAME }}"
+            BACKUP_DIR="/var/backups/${APP_NAME}"
+            TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+
+            echo "🚀 Starting deployment of ${APP_NAME}..."
+
+            # Create directories
+            mkdir -p ${APP_DIR}/bin
+            mkdir -p ${BACKUP_DIR}
+
+            # Backup current binary if exists
+            if [ -f "${APP_DIR}/bin/${APP_NAME}" ]; then
+              echo "📦 Creating backup..."
+              cp ${APP_DIR}/bin/${APP_NAME} ${BACKUP_DIR}/${APP_NAME}_${TIMESTAMP}
+              echo "✓ Backup created: ${APP_NAME}_${TIMESTAMP}"
+            fi
+
+            # Stop the service
+            echo "⏸️  Stopping ${SERVICE_NAME} service..."
+            sudo systemctl stop ${SERVICE_NAME}
+
+            # Move new binary to app directory
+            echo "📂 Installing new binary..."
+            mv /tmp/${APP_NAME} ${APP_DIR}/bin/${APP_NAME}
+            chmod +x ${APP_DIR}/bin/${APP_NAME}
+
+            # Verify binary
+            echo "✓ Binary version:"
+            ${APP_DIR}/bin/${APP_NAME} -version || echo "Version flag not available"
+
+            # Start the service
+            echo "▶️  Starting ${SERVICE_NAME} service..."
+            sudo systemctl start ${SERVICE_NAME}
+
+            # Wait for service to start
+            sleep 3
+
+            # Check service status
+            if sudo systemctl is-active --quiet ${SERVICE_NAME}; then
+              echo "✅ Service is running"
+            else
+              echo "❌ Service failed to start"
+              echo "📋 Service status:"
+              sudo systemctl status ${SERVICE_NAME} --no-pager -l
+
+              # Rollback
+              if [ -f "${BACKUP_DIR}/${APP_NAME}_${TIMESTAMP}" ]; then
+                echo "🔄 Rolling back to previous version..."
+                cp ${BACKUP_DIR}/${APP_NAME}_${TIMESTAMP} ${APP_DIR}/bin/${APP_NAME}
+                sudo systemctl start ${SERVICE_NAME}
+              fi
+
+              exit 1
+            fi
+
+            # Clean old backups (keep last 5)
+            echo "🧹 Cleaning old backups..."
+            cd ${BACKUP_DIR}
+            ls -t ${APP_NAME}_* 2>/dev/null | tail -n +6 | xargs -r rm
+
+            echo "✅ Deployment completed successfully!"
+
+            # Show service status
+            echo "📊 Service status:"
+            sudo systemctl status ${SERVICE_NAME} --no-pager -l | head -20
+          ENDSSH
+
+      - name: Health check
+        run: |
+          echo "🏥 Running health check..."
+          sleep 5
+
+          max_attempts=5
+          attempt=1
+
+          while [ $attempt -le $max_attempts ]; do
+            echo "Attempt $attempt/$max_attempts..."
+
+            response=$(curl -s -o /dev/null -w "%{http_code}" http://${{ secrets.SERVER_IP }}:${{ secrets.APP_PORT }}/health || echo "000")
+
+            if [ "$response" = "200" ]; then
+              echo "✅ Health check passed (HTTP $response)"
+              exit 0
+            fi
+
+            if [ $attempt -lt $max_attempts ]; then
+              echo "⏳ Waiting 10 seconds before retry..."
+              sleep 10
+            fi
+
+            attempt=$((attempt + 1))
+          done
+
+          echo "❌ Health check failed after $max_attempts attempts"
+          exit 1
+
+      - name: Test application endpoints
+        run: |
+          echo "🧪 Testing application endpoints..."
+
+          # Test root endpoint
+          curl -f http://${{ secrets.SERVER_IP }}:${{ secrets.APP_PORT }}/ || echo "Root endpoint test failed"
+
+          # Test health endpoint
+          curl -f http://${{ secrets.SERVER_IP }}:${{ secrets.APP_PORT }}/health || echo "Health endpoint test failed"
+
+          echo "✅ Endpoint tests completed"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -f ~/.ssh/deploy_key
+          rm -f ${{ env.APP_NAME }}
+
+      - name: Notify on success
+        if: success()
+        run: |
+          echo "🎉 Deployment successful!"
+          echo "📊 Deployed: ${{ github.sha }}"
+          echo "🌐 URL: https://${{ secrets.APP_URL }}"
+          # Add Slack/Discord/Telegram notification here
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          echo "❌ Deployment failed!"
+          echo "🔍 Check logs: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          # Add Slack/Discord/Telegram notification here
+
+# ==========================================
+# SECRETS REQUIRED (GitHub Repository Settings > Secrets and variables > Actions)
+# ==========================================
+#
+# SSH_PRIVATE_KEY    - Private SSH key for server access
+# SSH_USER           - SSH username (e.g., deploy)
+# SERVER_IP          - Server IP address or domain
+# APP_DIR            - Application directory (e.g., /opt/goapp)
+# APP_PORT           - Application port (e.g., 8080)
+# APP_URL            - Public application URL (e.g., api.example.com)
+# SERVICE_NAME       - Systemd service name (e.g., goapp)
+#
+# ==========================================
+# SERVER SETUP REQUIREMENTS
+# ==========================================
+#
+# 1. Create application user:
+#    sudo useradd -r -s /bin/false goapp
+#    sudo mkdir -p /opt/goapp/bin
+#    sudo chown -R goapp:goapp /opt/goapp
+#
+# 2. Create deployment user:
+#    sudo adduser deploy
+#    sudo usermod -aG goapp deploy
+#
+# 3. Add SSH public key for deploy user:
+#    sudo -u deploy mkdir -p /home/deploy/.ssh
+#    sudo -u deploy nano /home/deploy/.ssh/authorized_keys
+#    # Paste your public key
+#    sudo chmod 700 /home/deploy/.ssh
+#    sudo chmod 600 /home/deploy/.ssh/authorized_keys
+#
+# 4. Grant sudo permissions for systemctl:
+#    sudo visudo
+#    # Add: deploy ALL=(ALL) NOPASSWD: /bin/systemctl start goapp
+#    # Add: deploy ALL=(ALL) NOPASSWD: /bin/systemctl stop goapp
+#    # Add: deploy ALL=(ALL) NOPASSWD: /bin/systemctl status goapp
+#    # Add: deploy ALL=(ALL) NOPASSWD: /bin/systemctl restart goapp
+#
+# 5. Create systemd service file:
+#    sudo nano /etc/systemd/system/goapp.service
+#    # See: ../../06-go-deployment/systemd-services/goapp.service
+#
+# 6. Enable and start service:
+#    sudo systemctl daemon-reload
+#    sudo systemctl enable goapp
+#    sudo systemctl start goapp
+#
+# 7. Configure Nginx reverse proxy (if needed):
+#    # See: ../../06-go-deployment/nginx-config/go-app.conf
+#
+# 8. Configure firewall:
+#    sudo ufw allow 22/tcp
+#    sudo ufw allow 80/tcp
+#    sudo ufw allow 443/tcp
+#    sudo ufw enable
+#
+# ==========================================
+# SYSTEMD SERVICE PERMISSIONS
+# ==========================================
+#
+# Allow deploy user to manage the service:
+#
+# Option 1: Using sudoers (shown above)
+#
+# Option 2: Using PolicyKit:
+#    sudo nano /etc/polkit-1/localauthority/50-local.d/deploy-goapp.pkla
+#
+#    [Allow deploy user to manage goapp service]
+#    Identity=unix-user:deploy
+#    Action=org.freedesktop.systemd1.manage-units
+#    ResultAny=yes
+#    ResultInactive=yes
+#    ResultActive=yes
+#
+# ==========================================
+# ADDING VERSION AND BUILD INFO TO GO APP
+# ==========================================
+#
+# Add these variables to your main.go:
+#
+# var (
+#     version   string = "dev"
+#     buildTime string = "unknown"
+# )
+#
+# func main() {
+#     versionFlag := flag.Bool("version", false, "Print version information")
+#     flag.Parse()
+#
+#     if *versionFlag {
+#         fmt.Printf("Version: %s\n", version)
+#         fmt.Printf("Build Time: %s\n", buildTime)
+#         os.Exit(0)
+#     }
+#
+#     // Rest of your application...
+# }
+#
+# ==========================================
+# ENVIRONMENT VARIABLES
+# ==========================================
+#
+# Set environment variables in systemd service file:
+#
+# [Service]
+# Environment="GO_ENV=production"
+# Environment="PORT=8080"
+# Environment="DATABASE_URL=postgres://..."
+# EnvironmentFile=/opt/goapp/.env
+#
+# Or create .env file on server:
+#    sudo -u goapp nano /opt/goapp/.env
+#
+# ==========================================
+# TESTING DEPLOYMENT LOCALLY
+# ==========================================
+#
+# 1. Build binary:
+#    CGO_ENABLED=0 GOOS=linux go build -o goapp
+#
+# 2. Test on server:
+#    scp goapp user@server:/tmp/
+#    ssh user@server
+#    sudo systemctl stop goapp
+#    sudo mv /tmp/goapp /opt/goapp/bin/
+#    sudo chmod +x /opt/goapp/bin/goapp
+#    sudo systemctl start goapp
+#    sudo systemctl status goapp
+#
+# 3. Test health endpoint:
+#    curl http://localhost:8080/health
+#
+# ==========================================
+# ROLLBACK PROCEDURE
+# ==========================================
+#
+# If deployment fails:
+#
+# 1. SSH to server:
+#    ssh deploy@server
+#
+# 2. List backups:
+#    ls -lht /var/backups/goapp/
+#
+# 3. Restore previous version:
+#    sudo systemctl stop goapp
+#    sudo cp /var/backups/goapp/goapp_TIMESTAMP /opt/goapp/bin/goapp
+#    sudo chmod +x /opt/goapp/bin/goapp
+#    sudo systemctl start goapp
+#
+# 4. Verify:
+#    sudo systemctl status goapp
+#    curl http://localhost:8080/health
+#
+# ==========================================
+# MONITORING AND LOGGING
+# ==========================================
+#
+# View logs:
+#    journalctl -u goapp -f
+#    journalctl -u goapp -n 100
+#    journalctl -u goapp --since "1 hour ago"
+#
+# Check service status:
+#    systemctl status goapp
+#
+# Check process:
+#    ps aux | grep goapp
+#
+# Check listening ports:
+#    sudo netstat -tlpn | grep goapp
+#    sudo ss -tlpn | grep goapp
+#
+# ==========================================
+# BEST PRACTICES
+# ==========================================
+#
+# 1. Always run tests before deployment
+# 2. Use semantic versioning
+# 3. Keep backups of previous versions
+# 4. Monitor application health
+# 5. Use structured logging in your app
+# 6. Implement graceful shutdown
+# 7. Add health check endpoints
+# 8. Use environment variables for config
+# 9. Never commit secrets to repository
+# 10. Test rollback procedure regularly
+#
